@@ -361,6 +361,34 @@ def test_axolotl_output_has_body_centre():
     assert abs(output.f0_x - 270) < 10
 
 
+@pytest.mark.parametrize(
+    "fallback, recovered",
+    [("off", False), ("absolute", True), ("quantile", True)],
+)
+def test_still_axolotl_missed_at_start_is_redetected(fallback, recovered):
+    from stytra.experiments.fish_pipelines import AxolotlTrackingPipeline
+
+    frame = np.full((400, 400), 90, np.uint8)
+    cv2.ellipse(frame, (200, 200), (60, 10), 0, 0, 360, 10, -1)
+    cv2.circle(frame, (255, 200), 16, 10, -1)
+    frame = cv2.GaussianBlur(frame, (9, 9), 0)
+    pipeline = AxolotlTrackingPipeline()
+    pipeline.setup()
+    params = pipeline.fishtrack._params
+    params.arena_x, params.arena_y, params.arena_r = 200.0, 200.0, 190.0
+    params.fallback, params.bg_threshold, params.fallback_bg_threshold = fallback, 25, 30
+    params.fish_area = (300, 400)
+    for _ in range(120):
+        pipeline.run(frame)
+    params.fish_area = (300, 20000)
+    outputs = [pipeline.run(frame)[1] for _ in range(60)]
+    detected = [not np.isnan(o.f0_x) for o in outputs]
+    assert all(detected) if recovered else not any(detected)
+    if recovered:
+        assert abs(outputs[-1].f0_x - 270) < 10 and abs(outputs[-1].f0_y - 200) < 3
+        assert pipeline.fishtrack.background.median_small[44, 44] > 80
+
+
 def test_dot_clipped_to_arena_affine(app):
     calibrator = CircleCalibrator()
     calibrator.mm_px = 0.2

@@ -125,6 +125,21 @@ def _floor_estimate(sub, inside, scale=8):
     return cv2.resize(floor, (sub.shape[1], sub.shape[0]), interpolation=cv2.INTER_LINEAR)
 
 
+# One-frame intensity mask as in axolotl_tracking_batch_v1.3.beta.ipynb: Gaussian blur, then an
+# absolute or quantile threshold inside the arena. For a dark animal (invert) the quantile is
+# mirrored, e.g. 0.995 keeps the darkest 0.5 % of arena pixels. Returns (mask, threshold used).
+def intensity_mask(sub, inside, invert, method, intensity, quantile):
+    blur = cv2.GaussianBlur(sub, (5, 5), 0)
+    if method == "quantile":
+        cdf = np.cumsum(cv2.calcHist([blur], [0], inside, [256], [0, 256]).ravel())
+        if cdf[-1] == 0:
+            return np.zeros(sub.shape, np.uint8), 0
+        target = (1.0 - quantile if invert else quantile) * cdf[-1]
+        intensity = int(min(np.searchsorted(cdf, target), 255))
+    selected = blur <= intensity if invert else blur > intensity
+    return (selected & (inside > 0)).astype(np.uint8), int(intensity)
+
+
 # Median-of-frames background with the tracked animal masked out of every new sample.
 class MedianBackground:
     def __init__(self, scale=4, min_samples=5):
@@ -171,6 +186,27 @@ class MedianBackground:
         if stop == self.stack.shape[1]:
             self.median_small, self.full, self.stack = self.building, None, None
 
+    # Downsampled animal mask, grown by a safety margin, marking pixels kept out of the background.
+    def _hide_mask(self, animal):
+        hide = _shrink(animal * 255, self.scale) > 0
+        return cv2.dilate(hide.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+
+    # Remove an animal the median has absorbed: inpaint it from the surrounding floor in the
+    # median and in every stored sample, and drop the pending median that still contains it.
+    def repair(self, animal):
+        if self.median_small is None or not animal.any():
+            return
+        hide = self._hide_mask(animal)
+        if hide.shape != self.median_small.shape:
+            return
+        self.median_small = cv2.inpaint(
+            self.median_small, hide.astype(np.uint8), 3, cv2.INPAINT_TELEA
+        )
+        for sample in self.samples:
+            sample[hide] = self.median_small[hide]
+        self.full = None
+        self.stack = None
+
     # Every `interval` frames store a downsampled frame, animal pixels replaced by background;
     # the new median is spread over the following frames to avoid a per-sample time spike.
     def update(self, sub, background, animal, n_frames, interval):
@@ -182,8 +218,7 @@ class MedianBackground:
             return
         small = _shrink(sub, self.scale)
         if animal is not None and animal.any():
-            hide = _shrink(animal * 255, self.scale) > 0
-            hide = cv2.dilate(hide.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+            hide = self._hide_mask(animal)
             small[hide] = _shrink(background, self.scale)[hide]
         self.samples.append(small)
         while len(self.samples) > max(int(n_frames), 1):
@@ -202,7 +237,9 @@ class AxolotlTrackingMethod(ImageToDataNode):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, name="axolotl_tracking", **kwargs)
         self.monitored_headers = ["biggest_area", "f0_theta"]
-        self.diagnostic_image_options = ["background", "difference", "axolotl detection"]
+        self.diagnostic_image_options = [
+            "background", "difference", "axolotl detection", "intensity threshold"
+        ]
         self.fishes = None
         self.background = MedianBackground()
         self.last_animal = None
@@ -240,6 +277,67 @@ class AxolotlTrackingMethod(ImageToDataNode):
         self.background.reset()
         self.last_animal = None
 
+    # Accept connected components of `mask` that look like an axolotl, largest first.
+    # Returns (pose rows, animal mask, body centre, biggest area, messages).
+    def _find_animals(
+        self, mask, x0, y0, frame_shape, n_fish_max, n_segments, fish_area,
+        border_margin, min_elongation, min_fill,
+    ):
+        animal = np.zeros(mask.shape, np.uint8)
+        _, labels, stats, centroids = cv2.connectedComponentsWithStats(mask)
+        stats[1:, cv2.CC_STAT_LEFT] += x0
+        stats[1:, cv2.CC_STAT_TOP] += y0
+        max_area = float(np.max(stats[1:, cv2.CC_STAT_AREA])) if len(stats) > 1 else 0.0
+        found, messages, body = [], [], (np.nan, np.nan)
+        for i_comp in np.argsort(stats[1:, cv2.CC_STAT_AREA])[::-1] + 1:
+            if len(found) >= n_fish_max:
+                break
+            area = stats[i_comp, cv2.CC_STAT_AREA]
+            if not fish_area[0] < area < fish_area[1]:
+                continue
+
+            left = stats[i_comp, cv2.CC_STAT_LEFT]
+            top = stats[i_comp, cv2.CC_STAT_TOP]
+            width = stats[i_comp, cv2.CC_STAT_WIDTH]
+            height = stats[i_comp, cv2.CC_STAT_HEIGHT]
+            if (
+                left < border_margin
+                or top < border_margin
+                or left + width > frame_shape[1] - border_margin
+                or top + height > frame_shape[0] - border_margin
+            ):
+                messages.append("W:An object of right area found outside margins")
+                continue
+
+            component = (
+                labels[top - y0 : top - y0 + height, left - x0 : left - x0 + width]
+                == i_comp
+            ).astype(np.uint8)
+            ys, xs = np.nonzero(component)
+            eigenvalues = np.sort(
+                np.linalg.eigvalsh(np.cov(np.stack([xs, ys]).astype(float)))
+            )
+            elongation = np.sqrt(eigenvalues[1] / max(eigenvalues[0], 1e-6))
+            fill = area / float(width * height)
+            if elongation < min_elongation or fill < min_fill:
+                messages.append("W:Object of right area rejected by shape")
+                continue
+
+            points = axolotl_centerline(component, n_segments + 1)
+            if points is None:
+                messages.append("W:No centerline found")
+                continue
+            points = points + np.array([left, top])
+
+            angles = np.mod(points_to_angles(points) + np.pi, np.pi * 2) - np.pi
+            angles[1:] = np.unwrap(angles[1:] - angles[0])
+            found.append(np.concatenate([points[0], angles]))
+
+            animal[top - y0 : top - y0 + height, left - x0 : left - x0 + width] |= component
+            if len(found) == 1:
+                body = (centroids[i_comp, 0] + x0, centroids[i_comp, 1] + y0)
+        return found, animal, body, max_area, messages
+
     # Per frame: subtract inverted background, filter components, fit centerlines, track.
     def _process(
         self,
@@ -248,7 +346,9 @@ class AxolotlTrackingMethod(ImageToDataNode):
         n_segments: Param(10, (2, 30)),
         invert: Param(True, desc="Animal darker than background (white projector)"),
         bg_threshold: Param(
-            25, (1, 255), desc="Gray levels the animal differs from the background"
+            25,
+            (1, 255),
+            desc="Gray levels the animal is darker than the background",
         ),
         bg_n_frames: Param(30, (1, 300), desc="Frames in the median background"),
         bg_interval: Param(10, (1, 500), desc="Frames between background samples"),
@@ -257,6 +357,21 @@ class AxolotlTrackingMethod(ImageToDataNode):
         arena_r: Param(0.0, (0.0, 10000.0), desc="Arena radius, 0 = whole frame"),
         arena_margin: Param(
             15, (0, 300), desc="Pixels excluded inside the arena edge (dark wall)"
+        ),
+        fallback: Param(
+            "absolute",
+            ["off", "absolute", "quantile"],
+            desc="One-frame intensity threshold used when the background finds no animal",
+            gui=False,
+        ),
+        fallback_bg_threshold: Param(
+            30, (0, 255), desc="absolute fallback: gray level at or below which pixels are animal"
+        ),
+        fallback_quantile: Param(
+            0.995,
+            (0.5, 1.0, 0.0005),
+            desc="quantile: animal = darkest (1 - q) fraction of arena pixels",
+            gui=False,
         ),
         fish_area: Param((800, 20000), (1, 100000)),
         border_margin: Param(5, (0, 100)),
@@ -287,74 +402,34 @@ class AxolotlTrackingMethod(ImageToDataNode):
             gray = np.clip(gray, 0, 255).astype(np.uint8)
 
         sub, inside, x0, y0 = _arena_crop(gray, (arena_x, arena_y, arena_r), arena_margin)
-        bg, _ = self.background.get(sub, inside, key=(x0, y0, sub.shape))
+        bg, bg_ready = self.background.get(sub, inside, key=(x0, y0, sub.shape))
         diff = cv2.subtract(bg, sub) if invert else cv2.subtract(sub, bg)
         mask = ((diff > bg_threshold) & (inside > 0)).astype(np.uint8)
-        animal = np.zeros(sub.shape, np.uint8)
-        _, labels, stats, centroids = cv2.connectedComponentsWithStats(mask)
-        body = (np.nan, np.nan)
-        stats[1:, cv2.CC_STAT_LEFT] += x0
-        stats[1:, cv2.CC_STAT_TOP] += y0
+        shape_args = (
+            x0, y0, gray.shape, n_fish_max, n_segments, fish_area,
+            border_margin, min_elongation, min_fill,
+        )
+        found, animal, body, max_area, messages = self._find_animals(mask, *shape_args)
 
-        try:
-            max_area = float(np.max(stats[1:, cv2.CC_STAT_AREA]))
-        except ValueError:
-            max_area = 0.0
-
-        messages = []
-        nofish = True
-        n_found = 0
-        order = np.argsort(stats[1:, cv2.CC_STAT_AREA])[::-1] + 1
-        for i_comp in order:
-            if n_found >= n_fish_max:
-                break
-            area = stats[i_comp, cv2.CC_STAT_AREA]
-            if not fish_area[0] < area < fish_area[1]:
-                continue
-
-            left = stats[i_comp, cv2.CC_STAT_LEFT]
-            top = stats[i_comp, cv2.CC_STAT_TOP]
-            width = stats[i_comp, cv2.CC_STAT_WIDTH]
-            height = stats[i_comp, cv2.CC_STAT_HEIGHT]
-            if (
-                left < border_margin
-                or top < border_margin
-                or left + width > gray.shape[1] - border_margin
-                or top + height > gray.shape[0] - border_margin
-            ):
-                messages.append("W:An object of right area found outside margins")
-                continue
-
-            component = (
-                labels[top - y0 : top - y0 + height, left - x0 : left - x0 + width]
-                == i_comp
+        # A still animal can be absorbed by the median; re-find it from this frame's intensity
+        # alone and paint it out of the background so the median recovers.
+        fallback_mask = None
+        if not found and bg_ready and fallback != "off":
+            fallback_mask, level = intensity_mask(
+                sub, inside, invert, fallback, fallback_bg_threshold, fallback_quantile
             )
-            component = component.astype(np.uint8)
-            ys, xs = np.nonzero(component)
-            eigenvalues = np.sort(
-                np.linalg.eigvalsh(np.cov(np.stack([xs, ys]).astype(float)))
+            found_fb, animal_fb, body_fb, area_fb, messages_fb = self._find_animals(
+                fallback_mask, *shape_args
             )
-            elongation = np.sqrt(eigenvalues[1] / max(eigenvalues[0], 1e-6))
-            fill = area / float(width * height)
-            if elongation < min_elongation or fill < min_fill:
-                messages.append("W:Object of right area rejected by shape")
-                continue
+            if found_fb:
+                found, animal, body, max_area = found_fb, animal_fb, body_fb, area_fb
+                messages = messages_fb + [
+                    "I:Animal re-detected by {} threshold {}".format(fallback, level)
+                ]
+                self.background.repair(animal)
+                bg, _ = self.background.get(sub, inside, key=(x0, y0, sub.shape))
 
-            points = axolotl_centerline(component, n_segments + 1)
-            if points is None:
-                messages.append("W:No centerline found")
-                continue
-            points = points + np.array([left, top])
-
-            angles = np.mod(points_to_angles(points) + np.pi, np.pi * 2) - np.pi
-            angles[1:] = np.unwrap(angles[1:] - angles[0])
-            fish_coords = np.concatenate([points[0], angles])
-
-            animal[top - y0 : top - y0 + height, left - x0 : left - x0 + width] |= component
-            if nofish:
-                body = (centroids[i_comp, 0] + x0, centroids[i_comp, 1] + y0)
-            nofish = False
-            n_found += 1
+        for fish_coords in found:
             if self.fishes.update(fish_coords):
                 messages.append("I:Updated previous fish")
             elif self.fishes.add_fish(fish_coords):
@@ -362,7 +437,7 @@ class AxolotlTrackingMethod(ImageToDataNode):
             else:
                 messages.append("E:More fish than n_fish max")
 
-        if nofish:
+        if not found:
             messages.append(
                 "W:No object of right area, between {:.0f} and {:.0f}".format(
                     *fish_area
@@ -383,6 +458,15 @@ class AxolotlTrackingMethod(ImageToDataNode):
                 full[region] = bg
             elif self.set_diagnostic == "difference":
                 full[region] = diff
+            elif self.set_diagnostic == "intensity threshold":
+                if fallback_mask is None:
+                    fallback_mask, _ = intensity_mask(
+                        sub, inside, invert,
+                        "absolute" if fallback == "absolute" else "quantile",
+                        fallback_bg_threshold, fallback_quantile,
+                    )
+                full = gray.copy()
+                full[region][fallback_mask > 0] = 255
             else:
                 full = gray.copy()
                 full[region][mask > 0] = 255
