@@ -664,6 +664,30 @@ def _tail_points_from_coords(coords, seglen):
     return xs, ys
 
 
+def _fish_overlay_data(current_data, names, n_fish, tail_length, n_segments):
+    """Per-fish pose rows and drawn segment length for the tracking overlay.
+
+    Fish columns are taken by name ("f0_..."), so extra outputs after them
+    (biggest_area, body_x, ...) are never drawn as tail angles. If the tracker
+    reports body_length, segments are scaled to the measured length;
+    otherwise tail_length / n_segments is used.
+    """
+    names = list(names)
+    named = len(names) == len(current_data)
+    if named:
+        n_data_per_fish = sum(n.startswith("f0_") for n in names)
+    else:
+        n_data_per_fish = (len(current_data) - 1) // n_fish
+    rows = np.array(current_data[: n_fish * n_data_per_fish], dtype=float).reshape(
+        n_fish, n_data_per_fish
+    )
+    n_angles = n_data_per_fish - 5
+    length = current_data[names.index("body_length")] if named and "body_length" in names else np.nan
+    if np.isfinite(length) and n_angles > 0:
+        return rows, length / n_angles
+    return rows, tail_length / n_segments
+
+
 class CameraViewFish(CameraViewCalib):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -690,24 +714,20 @@ class CameraViewFish(CameraViewCalib):
             self.current_frame_time
         )
 
-        n_fish = self.tracking_params.n_fish_max
-
-        n_data_per_fish = (
-            len(current_data) - 1
-        ) // n_fish  # the first is time, the last is area
-        n_points_tail = self.tracking_params.n_segments
+        output_type = getattr(self.experiment.pipeline.fishtrack, "_output_type", None)
         try:
-            retrieved_data = np.array(
-                current_data[:-1]  # the -1 if for the diagnostic area
-            ).reshape(n_fish, n_data_per_fish)
+            retrieved_data, tail_len = _fish_overlay_data(
+                current_data,
+                getattr(output_type, "_fields", ()),
+                self.tracking_params.n_fish_max,
+                self.tracking_params.tail_length,
+                self.tracking_params.n_segments,
+            )
             valid = np.logical_not(np.all(np.isnan(retrieved_data), 1))
             self.points_fish.setData(
                 y=retrieved_data[valid, 2], x=retrieved_data[valid, 0]
             )
-            if n_points_tail:
-                tail_len = (
-                    self.tracking_params.tail_length / self.tracking_params.n_segments
-                )
+            if self.tracking_params.n_segments:
                 ys, xs = _tail_points_from_coords(retrieved_data, tail_len)
                 self.lines_fish.setData(x=xs, y=ys)
         except ValueError as e:

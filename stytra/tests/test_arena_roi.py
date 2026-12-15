@@ -377,6 +377,7 @@ def test_still_axolotl_missed_at_start_is_redetected(fallback, recovered):
     params = pipeline.fishtrack._params
     params.arena_x, params.arena_y, params.arena_r = 200.0, 200.0, 190.0
     params.fallback, params.bg_threshold, params.fallback_bg_threshold = fallback, 25, 30
+    params.fix_background = False
     params.fish_area = (300, 400)
     for _ in range(120):
         pipeline.run(frame)
@@ -793,3 +794,85 @@ def test_arena_roi_synced_to_axolotl_tracking(app):
     sent = pipeline.serialize_changed_params()
     node_changes = next(v for v in sent.values() if "arena_r" in v)
     assert node_changes["arena_r"] == 550.0
+
+
+def test_overlay_ignores_extra_columns_and_uses_body_length():
+    from collections import namedtuple
+    from stytra.gui.camera_display import _fish_overlay_data, _tail_points_from_coords
+    from stytra.tracking.fish import _fish_column_names
+
+    names = _fish_column_names(0, 3) + ["biggest_area", "body_x", "body_y", "body_length"]
+    row = namedtuple("t", names)(100.0, 0, 50.0, 0, 0.0, 0, 0.0, 0.0, 0.0, 5000.0, 90.0, 50.0, 40.0)
+    rows, seglen = _fish_overlay_data(tuple(row), row._fields, 1, 250.0, 4)
+    assert rows.shape == (1, 9) and seglen == 10.0
+    ys, xs = _tail_points_from_coords(rows, seglen)
+    assert np.allclose(xs[-1], 140.0) and np.allclose(ys[-1], 50.0)
+
+    fish_names = _fish_column_names(0, 3) + ["biggest_area"]
+    fish_row = tuple(range(len(fish_names)))
+    rows, seglen = _fish_overlay_data(fish_row, fish_names, 1, 250.0, 4)
+    assert rows.shape == (1, 9) and seglen == 62.5
+
+
+def _fixed_bg_pipeline(fix, n_frames=6, interval=5):
+    from stytra.experiments.fish_pipelines import AxolotlTrackingPipeline
+
+    pipeline = AxolotlTrackingPipeline()
+    pipeline.setup()
+    params = pipeline.fishtrack._params
+    params.arena_x, params.arena_y, params.arena_r = 200.0, 200.0, 190.0
+    params.fix_background, params.bg_n_frames, params.bg_interval = fix, n_frames, interval
+    params.fish_area = (300, 20000)
+    params.bg_threshold, params.fallback, params.fallback_bg_threshold = 25, "absolute", 30
+    params.invert, params.arena_margin = True, 15
+    return pipeline
+
+
+def _animal_frame(cx, floor=200):
+    frame = np.full((400, 400), floor, np.uint8)
+    cv2.ellipse(frame, (cx, 200), (60, 10), 0, 0, 360, 60, -1)
+    cv2.circle(frame, (cx + 55, 200), 16, 60, -1)
+    return frame
+
+
+def test_fixed_background_is_frozen_after_collection():
+    pipeline = _fixed_bg_pipeline(True)
+    method = pipeline.fishtrack
+    for i in range(6 * 5 + 5):
+        _, out = pipeline.run(_animal_frame(150 + i))
+    assert method.fixed_background.complete(6)
+    frozen = method.fixed_background.median_small.copy()
+    assert abs(int(frozen[25, 25]) - 200) < 3
+    assert not np.isnan(out.f0_x)
+
+    for _ in range(200):
+        pipeline.run(_animal_frame(150, floor=150))
+    assert np.array_equal(method.fixed_background.median_small, frozen)
+    assert abs(int(method.background.median_small[25, 25]) - 150) < 3
+
+
+def test_dynamic_mode_still_updates_and_fixed_is_still_built():
+    pipeline = _fixed_bg_pipeline(False)
+    method = pipeline.fishtrack
+    for i in range(6 * 5 + 5):
+        pipeline.run(_animal_frame(150 + i))
+    assert method.fixed_background.complete(6)
+    for _ in range(200):
+        _, out = pipeline.run(_animal_frame(150, floor=150))
+    assert abs(int(method.background.median_small[25, 25]) - 150) < 3
+    assert not np.isnan(out.f0_x)
+
+
+def test_fixed_background_param_and_diagnostic_in_gui(app):
+    from lightparam.gui import ParameterGui
+    from stytra.experiments.fish_pipelines import AxolotlTrackingPipeline
+
+    pipeline = AxolotlTrackingPipeline()
+    pipeline.setup()
+    method = pipeline.fishtrack
+    names = list(ParameterGui(method._params).param_widgets)
+    assert names[names.index("invert") + 1] == "fix_background"
+    assert "fixed_background" in method.diagnostic_image_options
+    method.set_diagnostic = "fixed_background"
+    pipeline.run(_animal_frame(150))
+    assert method.diagnostic_image is not None and method.diagnostic_image.max() > 150

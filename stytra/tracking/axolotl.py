@@ -207,6 +207,14 @@ class MedianBackground:
         self.full = None
         self.stack = None
 
+    # True once the median of `n_frames` samples has been fully computed and published.
+    def complete(self, n_frames):
+        return (
+            self.median_small is not None
+            and self.stack is None
+            and len(self.samples) >= max(int(n_frames), 1)
+        )
+
     # Every `interval` frames store a downsampled frame, animal pixels replaced by background;
     # the new median is spread over the following frames to avoid a per-sample time spike.
     def update(self, sub, background, animal, n_frames, interval):
@@ -238,10 +246,12 @@ class AxolotlTrackingMethod(ImageToDataNode):
         super().__init__(*args, name="axolotl_tracking", **kwargs)
         self.monitored_headers = ["biggest_area", "f0_theta"]
         self.diagnostic_image_options = [
-            "background", "difference", "axolotl detection", "intensity threshold"
+            "background", "fixed_background", "difference", "axolotl detection",
+            "intensity threshold",
         ]
         self.fishes = None
         self.background = MedianBackground()
+        self.fixed_background = MedianBackground()
         self.last_animal = None
 
     # Reset the tracker when segment or fish-count params change, or on reset flag.
@@ -263,7 +273,7 @@ class AxolotlTrackingMethod(ImageToDataNode):
                     ]
                 )
             )
-            + ["biggest_area", "body_x", "body_y"],
+            + ["biggest_area", "body_x", "body_y", "body_length"],
         )
         self._output_type_changed = True
         self.fishes = Fishes(
@@ -275,10 +285,11 @@ class AxolotlTrackingMethod(ImageToDataNode):
             persist_fish_for=self._params.persist_fish_for,
         )
         self.background.reset()
+        self.fixed_background.reset()
         self.last_animal = None
 
     # Accept connected components of `mask` that look like an axolotl, largest first.
-    # Returns (pose rows, animal mask, body centre, biggest area, messages).
+    # Returns (pose rows, animal mask, (body x, body y, centerline length), biggest area, messages).
     def _find_animals(
         self, mask, x0, y0, frame_shape, n_fish_max, n_segments, fish_area,
         border_margin, min_elongation, min_fill,
@@ -288,7 +299,7 @@ class AxolotlTrackingMethod(ImageToDataNode):
         stats[1:, cv2.CC_STAT_LEFT] += x0
         stats[1:, cv2.CC_STAT_TOP] += y0
         max_area = float(np.max(stats[1:, cv2.CC_STAT_AREA])) if len(stats) > 1 else 0.0
-        found, messages, body = [], [], (np.nan, np.nan)
+        found, messages, body = [], [], (np.nan, np.nan, np.nan)
         for i_comp in np.argsort(stats[1:, cv2.CC_STAT_AREA])[::-1] + 1:
             if len(found) >= n_fish_max:
                 break
@@ -335,7 +346,8 @@ class AxolotlTrackingMethod(ImageToDataNode):
 
             animal[top - y0 : top - y0 + height, left - x0 : left - x0 + width] |= component
             if len(found) == 1:
-                body = (centroids[i_comp, 0] + x0, centroids[i_comp, 1] + y0)
+                length = float(np.sum(np.linalg.norm(np.diff(points, axis=0), axis=1)))
+                body = (centroids[i_comp, 0] + x0, centroids[i_comp, 1] + y0, length)
         return found, animal, body, max_area, messages
 
     # Per frame: subtract inverted background, filter components, fit centerlines, track.
@@ -345,6 +357,12 @@ class AxolotlTrackingMethod(ImageToDataNode):
         n_fish_max: Param(1, (1, 50)),
         n_segments: Param(10, (2, 30)),
         invert: Param(True, desc="Animal darker than background (white projector)"),
+        fix_background: Param(
+            True,
+            desc="Track against a background built once after launch/reset from bg_n_frames "
+            "samples every bg_interval frames, then frozen; off = dynamic background "
+            "with fallback",
+        ),
         bg_threshold: Param(
             25,
             (1, 255),
@@ -402,7 +420,15 @@ class AxolotlTrackingMethod(ImageToDataNode):
             gray = np.clip(gray, 0, 255).astype(np.uint8)
 
         sub, inside, x0, y0 = _arena_crop(gray, (arena_x, arena_y, arena_r), arena_margin)
-        bg, bg_ready = self.background.get(sub, inside, key=(x0, y0, sub.shape))
+        key = (x0, y0, sub.shape)
+        fixed = self.fixed_background
+        fixed_bg, fixed_ready = fixed.get(sub, inside, key)
+        dynamic_bg, dynamic_ready = self.background.get(sub, inside, key)
+        fixed_done = fixed.complete(bg_n_frames)
+        if fix_background:
+            bg, bg_ready = fixed_bg, fixed_ready
+        else:
+            bg, bg_ready = dynamic_bg, dynamic_ready
         diff = cv2.subtract(bg, sub) if invert else cv2.subtract(sub, bg)
         mask = ((diff > bg_threshold) & (inside > 0)).astype(np.uint8)
         shape_args = (
@@ -414,7 +440,7 @@ class AxolotlTrackingMethod(ImageToDataNode):
         # A still animal can be absorbed by the median; re-find it from this frame's intensity
         # alone and paint it out of the background so the median recovers.
         fallback_mask = None
-        if not found and bg_ready and fallback != "off":
+        if not found and bg_ready and fallback != "off" and not fix_background:
             fallback_mask, level = intensity_mask(
                 sub, inside, invert, fallback, fallback_bg_threshold, fallback_quantile
             )
@@ -427,7 +453,8 @@ class AxolotlTrackingMethod(ImageToDataNode):
                     "I:Animal re-detected by {} threshold {}".format(fallback, level)
                 ]
                 self.background.repair(animal)
-                bg, _ = self.background.get(sub, inside, key=(x0, y0, sub.shape))
+                dynamic_bg, _ = self.background.get(sub, inside, key)
+                bg = dynamic_bg
 
         for fish_coords in found:
             if self.fishes.update(fish_coords):
@@ -449,13 +476,28 @@ class AxolotlTrackingMethod(ImageToDataNode):
             self.last_animal = animal
         elif self.last_animal is not None and self.last_animal.shape == animal.shape:
             animal = self.last_animal
-        self.background.update(sub, bg, animal, bg_n_frames, bg_interval)
+        self.background.update(sub, dynamic_bg, animal, bg_n_frames, bg_interval)
+        # The fixed background keeps sampling only until its first full median is published.
+        if not fixed_done:
+            fixed.update(sub, fixed_bg, animal, bg_n_frames, bg_interval)
+            if fixed.complete(bg_n_frames):
+                messages.append(
+                    "I:Fixed background built from {} frames".format(len(fixed.samples))
+                )
+            elif fix_background:
+                messages.append(
+                    "I:Building fixed background {}/{}".format(
+                        len(fixed.samples), int(bg_n_frames)
+                    )
+                )
 
         if self.set_diagnostic in self.diagnostic_image_options:
             full = np.zeros(gray.shape, np.uint8)
             region = (slice(y0, y0 + sub.shape[0]), slice(x0, x0 + sub.shape[1]))
             if self.set_diagnostic == "background":
-                full[region] = bg
+                full[region] = dynamic_bg
+            elif self.set_diagnostic == "fixed_background":
+                full[region] = fixed_bg
             elif self.set_diagnostic == "difference":
                 full[region] = diff
             elif self.set_diagnostic == "intensity threshold":
