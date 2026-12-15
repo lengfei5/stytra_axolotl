@@ -4,7 +4,7 @@ from queue import Empty
 import numpy as np
 import pyqtgraph as pg
 from PyQt5.QtCore import QRectF, QPointF, QTimer
-from PyQt5.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout
+from PyQt5.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QPushButton
 
 from skimage.io import imsave
 from numba import jit
@@ -139,6 +139,78 @@ class CameraViewWidget(QWidget):
         self.current_frame_time = None
 
         self.param_widget = None
+
+        self.calibrator = getattr(self.experiment, "calibrator", None)
+        self.roi_arena = pg.CircleROI(
+            pos=(0, 0), radius=1, pen=dict(color=(240, 180, 20), width=3)
+        )
+        self.roi_arena.setVisible(False)
+        self.display_area.addItem(self.roi_arena)
+
+        self.btn_arena = QPushButton("Arena ROI")
+        self.btn_arena.setCheckable(True)
+        self.btn_arena.setToolTip("Show and edit the circular arena ROI")
+        self.btn_arena.toggled.connect(self.toggle_arena_roi)
+        self.layout_control.addWidget(self.btn_arena)
+
+        self.setting_arena = False
+        self.roi_arena.sigRegionChanged.connect(self.set_arena_from_roi)
+        if self.calibrator is not None:
+            self.calibrator.sig_param_changed.connect(self.set_arena_from_tree)
+        self.set_arena_from_tree()
+
+    def calibrator_arena(self):
+        arena_fn = getattr(self.calibrator, "arena", None)
+        if arena_fn is None:
+            return None
+        return arena_fn()
+
+    def toggle_arena_roi(self, checked):
+        if checked and self.calibrator_arena() is None:
+            self.set_default_arena()
+        self.roi_arena.setVisible(checked)
+
+    def set_default_arena(self):
+        if self.current_image is not None:
+            h, w = self.current_image.shape[:2]
+        else:
+            rect = self.image_item.boundingRect()
+            w, h = rect.width(), rect.height()
+        r = 0.4 * min(w, h)
+        self.setting_arena = True
+        self.roi_arena.setPos((w / 2 - r, h / 2 - r), finish=False)
+        self.roi_arena.setSize((2 * r, 2 * r))
+        self.setting_arena = False
+        self.set_arena_from_roi()
+
+    def set_arena_from_tree(self, change=None):
+        if self.setting_arena:
+            return
+        arena = self.calibrator_arena()
+        if arena is None:
+            self.btn_arena.setChecked(False)
+            self.roi_arena.setVisible(False)
+            return
+        cx, cy, r = arena
+        self.setting_arena = True
+        self.roi_arena.setPos((cx - r, cy - r), finish=False)
+        self.roi_arena.setSize((2 * r, 2 * r))
+        self.setting_arena = False
+        self.btn_arena.setChecked(True)
+        self.roi_arena.setVisible(True)
+
+    def set_arena_from_roi(self):
+        if self.setting_arena or self.calibrator is None:
+            return
+        pos = self.roi_arena.pos()
+        size = self.roi_arena.size()
+        self.setting_arena = True
+        self.calibrator.arena_center = (
+            float(pos.x() + size.x() / 2),
+            float(pos.y() + size.y() / 2),
+        )
+        self.calibrator.arena_radius = float(size.x() / 2)
+        self.setting_arena = False
 
     def retrieve_image(self):
         """Update displayed frame while emptying frame source queue. This is done
@@ -538,23 +610,16 @@ class CameraViewCalib(CameraViewWidget):
         -------
 
         """
-        if calibrator.proj_to_cam is not None:
-            camera_points = (
-                np.pad(
-                    calibrator.points,
-                    ((0, 0), (0, 1)),
-                    mode="constant",
-                    constant_values=1,
-                )
-                @ calibrator.proj_to_cam.T
-            )
-
-            points_dicts = []
-            for point in camera_points:
-                xn, yn = point[::-1]
-                points_dicts.append(dict(x=xn, y=yn, size=8, brush=(210, 10, 10)))
-
-            self.points_calib.setData(points_dicts)
+        points_cam = getattr(calibrator, "points_cam", None)
+        if points_cam is None:
+            self.points_calib.setData([])
+            return
+        self.points_calib.setData(
+            [
+                dict(x=x, y=y, size=14, brush=(210, 10, 10), pen=(255, 255, 255))
+                for x, y in np.asarray(points_cam)
+            ]
+        )
 
     def set_pos_from_tree(self):
         pass

@@ -316,6 +316,7 @@ class TrackingExperiment(CameraVisualExperiment):
         self.pipeline = self.pipeline_cls()
         assert isinstance(self.pipeline, Pipeline)
         self.pipeline.setup(tree=self.dc)
+        self._sync_arena_to_tracking()
 
         if recording is None:
             # start frame dispatcher process:
@@ -417,6 +418,28 @@ class TrackingExperiment(CameraVisualExperiment):
         if self.stim_plot:  # but also if forced:
             self.window_main.stream_plot.add_stream(self.protocol_runner.dynamic_log)
 
+    def _sync_arena_to_tracking(self) -> None:
+        """Copy the calibrator's Arena ROI into tracking nodes that accept one."""
+        calibrator = getattr(self, "calibrator", None)
+        arena_fn = getattr(calibrator, "arena", None)
+        nodes = [
+            p
+            for p in self.pipeline.all_params.values()
+            if "arena_r" in p.params.values
+        ]
+        if arena_fn is None or not nodes:
+            return
+
+        def sync(*_):
+            arena = arena_fn() or (0.0, 0.0, 0.0)
+            for node_params in nodes:
+                node_params.arena_x, node_params.arena_y, node_params.arena_r = (
+                    float(v) for v in arena
+                )
+
+        calibrator.sig_param_changed.connect(sync)
+        sync()
+
     def send_gui_parameters(self) -> None:
         """
         Called upon gui timeout, put tracking parameters in the relative queue.
@@ -452,6 +475,10 @@ class TrackingExperiment(CameraVisualExperiment):
 
         # Save log and estimators:
         self.save_log(self.acc_tracking, "behavior_log")
+        for stimulus in self.protocol_runner.stimuli:
+            stim_log = getattr(stimulus, "saved_log", None)
+            if stim_log is not None and not stim_log.is_empty():
+                self.save_log(stim_log, stim_log.name)
         try:
             self.save_log(self.estimator.log, "estimator_log")
         except AttributeError:

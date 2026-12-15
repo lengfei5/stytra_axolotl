@@ -26,10 +26,26 @@ class Calibrator(ParametrizedQt):
         self.length_px = Param(None)
         self.cam_to_proj = Param(None)
         self.proj_to_cam = Param(None)
+        self.arena_center = Param(None)
+        self.arena_radius = Param(None)
 
         self.length_to_measure = "do not use the base class as a calibrator"
 
         self.sig_param_changed.connect(self.set_physical_scale)
+
+    def arena(self):
+        center = self.arena_center
+        radius = self.arena_radius
+        if not isinstance(center, (tuple, list)) or len(center) != 2:
+            return None
+        try:
+            cx, cy = (float(c) for c in center)
+            r = float(radius)
+        except (TypeError, ValueError):
+            return None
+        if not np.all(np.isfinite([cx, cy, r])) or r <= 0:
+            return None
+        return cx, cy, r
 
     def toggle(self):
         """ """
@@ -225,7 +241,7 @@ class CircleCalibrator(Calibrator):
             angles[i] = np.abs(
                 np.arccos(
                     np.sum((pt_prev - pt) * (pt_next - pt))
-                    / np.product(
+                    / np.prod(
                         [np.sqrt(np.sum((pt2 - pt) ** 2)) for pt2 in [pt_prev, pt_next]]
                     )
                 )
@@ -233,7 +249,7 @@ class CircleCalibrator(Calibrator):
         return angles
 
     @staticmethod
-    def _find_triangle(image, blob_params=None):
+    def _find_triangle(image, blob_params=None, arena=None):
         """Finds the three dots for calibration in the image
         (of a 30 60 90 degree triangle)
 
@@ -243,6 +259,8 @@ class CircleCalibrator(Calibrator):
             return: the three triangle points
         blob_params :
              (Default value = None)
+        arena :
+             (Default value = None)
 
         Returns
         -------
@@ -250,23 +268,112 @@ class CircleCalibrator(Calibrator):
             the three triangle points
 
         """
+        if arena is None:
+            if blob_params is None:
+                blobdet = cv2.SimpleBlobDetector_create()
+            else:
+                blobdet = cv2.SimpleBlobDetector_create(blob_params)
+            # TODO check if blob detection is robust
+            scaled_im = 255 - (image.astype(np.float32) * 255 / np.max(image)).astype(
+                np.uint8
+            )
+            keypoints = blobdet.detect(scaled_im)
+            if len(keypoints) != 3:
+                raise CalibrationException("3 points for calibration not found")
+            kps = np.array([k.pt for k in keypoints])
+
+            # Find the angles between the points
+            # and return the points sorted by the angles
+
+            return kps[np.argsort(CircleCalibrator._find_angles(kps)), :]
+
+        cx, cy, r = arena
+        mask = np.zeros(image.shape[:2], dtype=np.uint8)
+        cv2.circle(
+            mask,
+            (int(round(cx)), int(round(cy))),
+            max(int(round(r)) - 2, 1),
+            255,
+            -1,
+        )
+        inside = mask > 0
+        if not np.any(inside):
+            raise CalibrationException(
+                "The arena ROI does not overlap the image; move or resize the "
+                "arena ROI so that it contains the three calibration dots and retry"
+            )
+        values = image.astype(np.float32)
+        low = values[inside].min()
+        high = values[inside].max()
+        norm = np.clip((values - low) / max(high - low, 1e-6), 0.0, 1.0)
+        # Masked background estimate: blurring the masked image and dividing by the
+        # blurred mask keeps intensities outside the arena out of the background.
+        weights = inside.astype(np.float32)
+        sigma = max(r / 25.0, 2.0)
+        background = cv2.GaussianBlur(norm * weights, (0, 0), sigma) / np.maximum(
+            cv2.GaussianBlur(weights, (0, 0), sigma), 1e-6
+        )
+        response = np.clip(norm - background, 0.0, None)
+        # Drop bright blobs cut by the arena border so only dots fully inside count.
+        edge = inside & ~cv2.erode(mask, np.ones((5, 5), np.uint8)).astype(bool)
+        resp8 = (
+            np.clip(response / max(response[inside].max(), 1e-6), 0.0, 1.0) * 255
+        ).astype(np.uint8)
+        thr, _ = cv2.threshold(
+            resp8[inside], 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
+        )
+        bright = (resp8 > thr) & inside
+        _, labels = cv2.connectedComponents(bright.astype(np.uint8))
+        touching = np.unique(labels[edge & bright])
+        response[np.isin(labels, touching[touching > 0])] = 0.0
+        peak = response[inside].max()
+        if peak <= 0:
+            raise CalibrationException(
+                "No bright calibration dots inside the arena; move or resize the "
+                "arena ROI so that it contains the three dots and retry"
+            )
+        # White outside the arena so that the arena border is not a dark contour.
+        scaled_im = np.full(image.shape[:2], 255, dtype=np.uint8)
+        scaled_im[inside] = (
+            255 - np.clip(response[inside] / peak, 0.0, 1.0) * 255
+        ).astype(np.uint8)
+
+        def in_arena(kps):
+            return [k for k in kps if np.hypot(k.pt[0] - cx, k.pt[1] - cy) < r]
+
+        keypoints = in_arena(CircleCalibrator._detect_dots(scaled_im, blob_params))
+        if len(keypoints) != 3 and blob_params is None:
+            keypoints = in_arena(
+                CircleCalibrator._detect_dots(
+                    scaled_im, CircleCalibrator._bright_spot_params()
+                )
+            )
+        if len(keypoints) != 3:
+            raise CalibrationException(
+                "Expected exactly 3 calibration dots inside the arena, found {}. "
+                "Move or resize the arena ROI so that it contains the three dots "
+                "and retry.".format(len(keypoints))
+            )
+        kps = np.array([k.pt for k in keypoints])
+
+        return kps[np.argsort(CircleCalibrator._find_angles(kps)), :]
+
+    @staticmethod
+    def _detect_dots(image, blob_params=None):
         if blob_params is None:
             blobdet = cv2.SimpleBlobDetector_create()
         else:
             blobdet = cv2.SimpleBlobDetector_create(blob_params)
-        # TODO check if blob detection is robust
-        scaled_im = 255 - (image.astype(np.float32) * 255 / np.max(image)).astype(
-            np.uint8
-        )
-        keypoints = blobdet.detect(scaled_im)
-        if len(keypoints) != 3:
-            raise CalibrationException("3 points for calibration not found")
-        kps = np.array([k.pt for k in keypoints])
+        return blobdet.detect(image)
 
-        # Find the angles between the points
-        # and return the points sorted by the angles
-
-        return kps[np.argsort(CircleCalibrator._find_angles(kps)), :]
+    @staticmethod
+    def _bright_spot_params():
+        """Default blob detector parameters with a lower threshold and without the
+        convexity filter, so that the dimmer projector dots are found as well."""
+        params = cv2.SimpleBlobDetector_Params()
+        params.minThreshold = 30
+        params.filterByConvexity = False
+        return params
 
     @staticmethod
     def arr_to_tuple(arr):
@@ -295,7 +402,13 @@ class CircleCalibrator(Calibrator):
         -------
 
         """
-        self.points_cam = self._find_triangle(image)
+        arena = self.arena()
+        if arena is None:
+            raise CalibrationException(
+                "No arena set. Press 'Arena ROI' in the camera panel, fit the circle "
+                "to the arena, then calibrate again."
+            )
+        self.points_cam = self._find_triangle(image, arena=arena)
         points_proj = self.points
 
         x_proj = np.vstack([points_proj.T, np.ones(3)])

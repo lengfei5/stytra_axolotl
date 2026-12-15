@@ -2,6 +2,7 @@ from stytra.tracking.pipelines import Pipeline
 from stytra.tracking.preprocessing import Prefilter, BackgroundSubtractor
 from stytra.tracking.tail import CentroidTrackingMethod
 from stytra.tracking.fish import FishTrackingMethod
+from stytra.tracking.axolotl import AxolotlTrackingMethod
 from stytra.tracking.eyes import EyeTrackingMethod
 from stytra.gui.fishplots import TailStreamPlot, BoutPlot
 from stytra.gui.camera_display import (
@@ -48,9 +49,18 @@ class EyeTailTrackingPipeline(Pipeline):
         self.display_overlay = EyeTailTrackingSelection
 
 
+class AxolotlTrackingPipeline(Pipeline):
+    def __init__(self):
+        super().__init__()
+        self.fishtrack = AxolotlTrackingMethod(parent=self.root)
+        self.extra_widget = BoutPlot
+        self.display_overlay = CameraViewFish
+
+
 pipeline_dict = dict(
     tail=TailTrackingPipeline,
     fish=FishTrackingPipeline,
     eyes=EyeTrackingPipeline,
     eyes_tail=EyeTailTrackingPipeline,
+    axolotl=AxolotlTrackingPipeline,
 )

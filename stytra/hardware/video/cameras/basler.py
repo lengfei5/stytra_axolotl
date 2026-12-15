@@ -46,13 +46,27 @@ class BaslerCamera(Camera):
         # # try:
         if param == "exposure":
             self.camera.ExposureTime = val * 1000
-            return ""
-        # elif param == "framerate":
-        #     self.camera.FrameRate = 100
+            return self._resulting_framerate()
+        elif param == "framerate":
+            node = self.camera.AcquisitionFrameRate
+            self.camera.AcquisitionFrameRateEnable.Value = True
+            node.Value = min(max(float(val), node.Min), node.Max)
+            return self._resulting_framerate()
         elif param == "gain":
             self.camera.Gain = val
         else:
             return "W: " + param + " not implemented"
+
+    # Frame rate the camera can actually deliver with the current exposure and settings.
+    def _resulting_framerate(self):
+        try:
+            return [
+                "I:Basler frame rate {:.1f} Hz".format(
+                    self.camera.ResultingFrameRate.Value
+                )
+            ]
+        except Exception:
+            return []
 
     def read(self):
         """ """

@@ -218,12 +218,22 @@ class StimDisplayWidget:
                 p.setRenderHint(QPainter.SmoothPixmapTransform, 1)
                 if self.img is not None:
                     p.drawImage(QPoint(0, 0), self.img)
+                self._paint_idle(p, w, h)
 
         if self.calibrator is not None:
             if self.calibrator.enabled:
                 self.calibrator.paint_calibration_pattern(p, h, w)
 
         p.end()
+
+    def _paint_idle(self, p, w, h):
+        if self.calibrator is not None and self.calibrator.enabled:
+            return
+        paint_idle = getattr(
+            getattr(self.protocol_runner, "protocol", None), "paint_idle", None
+        )
+        if paint_idle is not None:
+            paint_idle(p, w, h, self.calibrator)
 
     def display_stimulus(self):
         """Function called by the protocol_runner timestep timer that update
@@ -347,6 +357,7 @@ class StimDisplayWidgetConditional(StimDisplayWidget):
                     p.setRenderHint(QPainter.SmoothPixmapTransform, 1)
                     if self.img is not None:
                         p.drawImage(QPoint(0, 0), self.img)
+                    self._paint_idle(p, w, h)
 
             if self.calibrator is not None:
                 if self.calibrator.enabled:

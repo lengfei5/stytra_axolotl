@@ -6,11 +6,14 @@ import pyqtgraph as pg
 
 from stytra.calibration import CircleCalibrator, CrossCalibrator, CalibrationException
 from stytra.stimulation.stimulus_display import StimDisplayWidget
-from PyQt5.QtWidgets import QVBoxLayout, QMessageBox
+from PyQt5.QtWidgets import QVBoxLayout, QMessageBox, QFileDialog
 from lightparam.gui import ControlSpin
 
 import cv2
+import json
 import logging
+from datetime import datetime
+from pathlib import Path
 
 
 class ProjectorViewer(pg.GraphicsLayoutWidget):
@@ -233,9 +236,23 @@ class ProjectorAndCalibrationWidget(QWidget):
             self.button_calibrate.clicked.connect(self.calibrate)
             self.layout_calibrate.addWidget(self.button_calibrate)
 
+        self.layout_calibrate.addWidget(self.button_show_calib)
+
+        if isinstance(experiment.calibrator, CircleCalibrator):
+            self.button_save_calib = QPushButton("Save")
+            self.button_save_calib.setToolTip(
+                "Save the calibration to a file and light the arena again"
+            )
+            self.button_save_calib.clicked.connect(self.save_calibration)
+            self.layout_calibrate.addWidget(self.button_save_calib)
+
+            self.button_load_calib = QPushButton("Load")
+            self.button_load_calib.setToolTip("Restore a saved calibration file")
+            self.button_load_calib.clicked.connect(lambda: self.load_calibration())
+            self.layout_calibrate.addWidget(self.button_load_calib)
+
         self.label_calibrate = QLabel(self.calibrator.length_to_measure)
         self.label_calibrate.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.layout_calibrate.addWidget(self.button_show_calib)
         self.layout_calibrate.addWidget(self.label_calibrate)
 
         self.calibrator_len_spin = ControlSpin(self.calibrator, "length_mm")
@@ -265,6 +282,121 @@ class ProjectorAndCalibrationWidget(QWidget):
         self.sig_calibrating.emit()
         self.experiment.window_display.widget_display.update()
 
+    def save_calibration(self):
+        """Write the current calibration to a JSON file, then hide the pattern."""
+        if self.calibrator.cam_to_proj is None or self.calibrator.points_cam is None:
+            QMessageBox.warning(
+                self, "Save calibration", "Run Calibrate successfully before saving."
+            )
+            return
+
+        def plain(value):
+            if value is None:
+                return None
+            return np.asarray(value, dtype=float).tolist()
+
+        data = dict(
+            saved_at=datetime.now().isoformat(timespec="seconds"),
+            cam_to_proj=plain(self.calibrator.cam_to_proj),
+            proj_to_cam=plain(self.calibrator.proj_to_cam),
+            points_proj=plain(self.calibrator.points),
+            points_cam=plain(self.calibrator.points_cam),
+            triangle_length=plain(self.calibrator.triangle_length),
+            length_mm=plain(self.calibrator.length_mm),
+            length_px=plain(self.calibrator.length_px),
+            mm_px=plain(self.calibrator.mm_px),
+            arena_center=plain(self.calibrator.arena_center),
+            arena_radius=plain(self.calibrator.arena_radius),
+        )
+        folder = Path(self.experiment.base_dir) / "calibrations"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / "calibration_{}.json".format(
+            datetime.now().strftime("%Y%m%d_%H%M%S")
+        )
+        with open(path, "w") as f:
+            json.dump(data, f, indent=2)
+        logging.info("Calibration saved to {}".format(path))
+        self.button_save_calib.setToolTip("Last saved: {}".format(path))
+
+        if self.calibrator.enabled:
+            self.calibrator.enabled = False
+            self.button_show_calib.setText("Show calibration")
+            self.sig_calibrating.emit()
+        camera_display = getattr(
+            getattr(self.experiment, "window_main", None), "camera_display", None
+        )
+        points_calib = getattr(camera_display, "points_calib", None)
+        if points_calib is not None:
+            points_calib.setData([])
+        self.experiment.window_display.widget_display.update()
+        return path
+
+    def load_calibration(self, path=None):
+        """Restore a calibration JSON written by Save, then light the screen."""
+        if path is None:
+            folder = Path(self.experiment.base_dir) / "calibrations"
+            path, _ = QFileDialog.getOpenFileName(
+                self,
+                "Load calibration",
+                str(folder if folder.is_dir() else self.experiment.base_dir),
+                "Calibration (*.json)",
+            )
+            if not path:
+                return None
+        path = Path(path)
+
+        try:
+            with open(path) as f:
+                data = json.load(f)
+            cam_to_proj = np.array(data["cam_to_proj"], dtype=float)
+            proj_to_cam = np.array(data["proj_to_cam"], dtype=float)
+            if cam_to_proj.shape != (2, 3) or proj_to_cam.shape != (2, 3):
+                raise ValueError("transform matrices must be 2x3")
+            if not (np.all(np.isfinite(cam_to_proj)) and np.all(np.isfinite(proj_to_cam))):
+                raise ValueError("transform matrices contain invalid numbers")
+            mm_px = float(data["mm_px"])
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            logging.exception("Could not load calibration {}".format(path))
+            QMessageBox.critical(
+                self, "Load calibration", "Could not load {}:\n{}".format(path, e)
+            )
+            return None
+
+        c = self.calibrator
+        if data.get("triangle_length") is not None:
+            c.triangle_length = int(data["triangle_length"])
+        if data.get("length_px") is not None:
+            c.length_px = data["length_px"]
+        if data.get("length_mm") is not None:
+            c.length_mm = float(data["length_mm"])
+        c.mm_px = mm_px
+        c.cam_to_proj = c.arr_to_tuple(cam_to_proj)
+        c.proj_to_cam = c.arr_to_tuple(proj_to_cam)
+        if data.get("points_proj") is not None:
+            c.points = np.array(data["points_proj"], dtype=float)
+        if data.get("points_cam") is not None:
+            c.points_cam = np.array(data["points_cam"], dtype=float)
+        if data.get("arena_center") is not None and data.get("arena_radius") is not None:
+            c.arena_center = tuple(float(v) for v in data["arena_center"])
+            c.arena_radius = float(data["arena_radius"])
+
+        logging.info("Calibration loaded from {}".format(path))
+        self.button_load_calib.setToolTip("Last loaded: {}".format(path))
+        self.calibrator_len_spin.update_display()
+
+        if c.enabled:
+            c.enabled = False
+            self.button_show_calib.setText("Show calibration")
+            self.sig_calibrating.emit()
+        camera_display = getattr(
+            getattr(self.experiment, "window_main", None), "camera_display", None
+        )
+        points_calib = getattr(camera_display, "points_calib", None)
+        if points_calib is not None:
+            points_calib.setData([])
+        self.experiment.window_display.widget_display.update()
+        return path
+
     def calibrate(self):
         """ """
         _, frame = self.experiment.frame_dispatcher.gui_queue.get()
@@ -287,6 +419,17 @@ class ProjectorAndCalibrationWidget(QWidget):
             error_box.exec_()
 
             return
+
+        logging.info(
+            "Calibration dots (camera px): {}".format(
+                np.round(self.calibrator.points_cam, 1).tolist()
+            )
+        )
+        camera_display = getattr(
+            getattr(self.experiment, "window_main", None), "camera_display", None
+        )
+        if hasattr(camera_display, "show_calibration"):
+            camera_display.show_calibration(self.calibrator)
 
         self.widget_proj_viewer.display_calibration_pattern(
             self.calibrator, frame.shape, frame
